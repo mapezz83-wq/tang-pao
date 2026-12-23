@@ -1,0 +1,912 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>3D 互动苹果 · 点哪啃哪</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #14161c; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #c { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+  #c.drag { cursor: grabbing; }
+  #hint { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); color: rgba(255,255,255,.72);
+          font-size: 14px; background: rgba(0,0,0,.35); padding: 8px 14px; border-radius: 999px; pointer-events: none; white-space: nowrap; }
+  #bar { position: fixed; top: 16px; right: 16px; display: flex; gap: 8px; align-items: center; }
+  #count { color: rgba(255,255,255,.75); font-size: 14px; margin-right: 4px; }
+  button { font: inherit; font-size: 14px; color: #fff; background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.25);
+           border-radius: 999px; padding: 7px 14px; cursor: pointer; }
+  button:hover { background: rgba(255,255,255,.22); }
+  #greet { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); pointer-events: none; opacity: 0; z-index: 5; }
+  #greet span { display: inline-block; font-size: clamp(44px, 9vw, 96px); font-weight: 800; letter-spacing: 0.12em; white-space: nowrap;
+    background: linear-gradient(180deg, #fff6c8 0%, #ffd35a 35%, #ff9a2e 70%, #e8412c 100%); -webkit-background-clip: text; background-clip: text; color: transparent;
+    filter: drop-shadow(0 0 18px rgba(255, 190, 70, .65)) drop-shadow(0 4px 10px rgba(0,0,0,.55));
+    -webkit-text-stroke: 1px rgba(120, 20, 10, .35); }
+  #greet.show { animation: greetPop 0.9s cubic-bezier(.2,.9,.25,1.25) forwards; }
+  #greet.hide { animation: greetFade 0.9s ease-in forwards; }
+  @keyframes greetPop { 0% { opacity: 0; transform: translate(-50%, -50%) scale(0.2) rotate(-8deg); } 60% { opacity: 1; transform: translate(-50%, -50%) scale(1.12) rotate(2deg); } 100% { opacity: 1; transform: translate(-50%, -50%) scale(1) rotate(0deg); } }
+  @keyframes greetFade { 0% { opacity: 1; transform: translate(-50%, -50%) scale(1); } 100% { opacity: 0; transform: translate(-50%, -60%) scale(0.92); } }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; color: #fff; font-size: 16px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="bar"><span id="count">已咬 0 口</span><button id="mute">🔊 声音</button></div>
+<div id="hint">拖动旋转 · 滚轮/双指缩放 · 点击苹果，点哪啃哪</div>
+<div id="greet"><span>平安夜快乐</span></div>
+<div id="err">你的浏览器不支持 WebGL，无法显示 3D 苹果。</div>
+<script>
+(function () {
+"use strict";
+const MAXB = 48;
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserveDrawingBuffer: true }) || canvas.getContext("webgl", { antialias: true });
+if (!gl) { document.getElementById("err").style.display = "flex"; return; }
+const isGL2 = (typeof WebGL2RenderingContext !== "undefined") && gl instanceof WebGL2RenderingContext;
+
+const VS = (isGL2 ? "#version 300 es\n" : "") + [
+(isGL2 ? "in vec2 aPos;" : "attribute vec2 aPos;"),
+"void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }"].join("\n");
+
+const FS = (isGL2 ? "#version 300 es\nprecision highp float;\nout vec4 fragColor;\n#define OUT fragColor\n" : "precision highp float;\n#define OUT gl_FragColor\n") + `
+uniform vec2 uRes;
+uniform mat3 uRot;      // world -> object
+uniform float uDist;
+uniform vec4 uBites[${MAXB}];
+uniform int uCount;
+uniform float uJolt;    // reaction strength
+uniform float uJoltT;
+uniform float uScale;   // regrow scale
+uniform float uTime;
+
+const vec3 CORE_C = vec3(0.0, -0.03, 0.0);
+const vec3 CORE_R = vec3(0.30, 0.40, 0.30);
+
+float smin(float a, float b, float k){ float h = clamp(0.5 + 0.5*(b-a)/k, 0.0, 1.0); return mix(b, a, h) - k*h*(1.0-h); }
+float smax(float a, float b, float k){ return -smin(-a, -b, k); }
+mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+
+float sdApple(vec3 p){
+  // natural apple: wider shoulders, five subtle lobes, dimples at top and bottom
+  float y = p.y;
+  float ang = atan(p.z, p.x);
+  float prof = 1.0 + 0.075*y - 0.085*y*y - 0.02*y*y*y;
+  prof *= 1.0 + 0.020*cos(5.0*ang + 0.6)*(0.55 + 0.45*smoothstep(-0.6, 0.7, y));
+  vec3 q = vec3(p.x/prof, (y + 0.02)*1.07, p.z/prof);
+  float d = (length(q) - 1.0) * 0.86;
+  // top dimple (stem cavity), slightly off-centre stem base
+  vec3 t = p - vec3(0.0, 1.00, 0.0);
+  t.xz *= 1.0 + 0.15*cos(5.0*ang);
+  d = smax(d, -(length(t*vec3(1.0, 1.15, 1.0)) - 0.34), 0.09);
+  // bottom dimple (calyx)
+  vec3 b = p - vec3(0.0, -1.00, 0.0);
+  d = smax(d, -(length(b*vec3(1.0, 1.2, 1.0)) - 0.28), 0.08);
+  return d;
+}
+float sdStem(vec3 p){
+  vec3 q = p - vec3(0.0, 0.80, 0.0);
+  q.xy = rot(-0.22) * q.xy;
+  float h = 0.30;
+  float yc = clamp(q.y, -h, h);
+  q.x -= 0.05*(yc/h)*(yc/h);
+  float r = 0.030 + 0.020*smoothstep(0.0, h, yc) + 0.012*smoothstep(-0.05, -h, yc);
+  r += 0.003*sin(yc*60.0);
+  vec2 d = vec2(length(q.xz) - r, abs(q.y) - h);
+  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - 0.008;
+}
+vec3 leafLocal(vec3 p){
+  vec3 q = p - vec3(0.05, 1.07, 0.0);
+  q.xz = rot(-0.55) * q.xz;
+  q.xy = rot(0.62) * q.xy;
+  return q;
+}
+float sdLeaf(vec3 p){
+  vec3 q = leafLocal(p);
+  float t = clamp(q.x / 0.34, -1.0, 1.0);
+  float w = 0.105 * pow(max(1.0 - t*t, 0.0), 0.75) + 0.003;
+  w *= 1.0 + 0.05*sin(q.x*90.0);
+  // midrib fold and gentle curl
+  q.y -= 0.035*(1.0 - t*t) - 0.9*q.z*q.z*sign(1.0) ;
+  q.y += 0.25*q.x*q.x;
+  vec3 r = vec3(0.34, 0.010, w);
+  float k0 = length(q / r), k1 = length(q / (r*r));
+  return k0 * (k0 - 1.0) / max(k1, 1e-4);
+}
+float sdCore(vec3 p){
+  // eaten apple core: narrow waist, wider near top and bottom, slight vertical ridges, rounded ends
+  float yy = clamp(p.y, -0.84, 0.80);
+  float r = 0.17 + 0.17*yy*yy + 0.05*yy*yy*yy*yy;
+  float ang = atan(p.z, p.x);
+  r += 0.010*cos(5.0*ang);
+  // round off the ends
+  float e = max(abs(p.y + 0.02) - 0.66, 0.0);
+  r *= sqrt(max(1.0 - (e/0.20)*(e/0.20), 0.0));
+  vec2 d = vec2(length(p.xz) - r, abs(p.y - yy));
+  float dc = min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+  return dc - 0.015;
+}
+// bite cutter: sphere whose surface is rippled by tooth marks around the bite axis
+float biteShape(vec3 p, vec4 b){
+  vec3 d = p - b.xyz;
+  float L = length(d);
+  float bs = L - b.w;
+  vec3 ax = normalize(b.xyz + vec3(1e-4));
+  vec3 t1 = normalize(cross(ax, vec3(0.0, 1.0, 0.0)) + vec3(1e-3, 0.0, 0.0));
+  vec3 t2 = cross(ax, t1);
+  float a = atan(dot(d, t2), dot(d, t1));
+  float teeth = sin(a*9.0) * 0.6 + sin(a*17.0 + 1.3) * 0.25;
+  float rp = length(d - ax*dot(d, ax));
+  bs += 0.012 * teeth * smoothstep(0.1, 0.6, b.w) * smoothstep(0.04, 0.30, rp);
+  return bs;
+}
+float mapScene(vec3 p, out float mat){
+  p /= uScale;
+  float sc = uScale;
+  float apple = sdApple(p);
+  float da = apple;
+  for (int i = 0; i < ${MAXB}; i++){
+    if (i >= uCount) break;
+    float bs = biteShape(p, uBites[i]);
+    da = smax(da, -bs, 0.03);
+  }
+  mat = 0.0;
+  if (uCount > 0) {
+    float core = sdCore(p);
+    float dc = max(core, apple);
+    if (dc < da && core < da) { da = dc; mat = 3.0; }
+  }
+  float st = sdStem(p);
+  if (st < da) { da = st; mat = 1.0; }
+  float lf = sdLeaf(p);
+  if (lf < da) { da = lf; mat = 2.0; }
+  return da * sc;
+}
+float mapD(vec3 p){ float m; return mapScene(p, m); }
+
+vec3 calcNormal(vec3 p){
+  vec2 e = vec2(0.0012, -0.0012);
+  return normalize(e.xyy*mapD(p + e.xyy) + e.yyx*mapD(p + e.yyx) + e.yxy*mapD(p + e.yxy) + e.xxx*mapD(p + e.xxx));
+}
+float softShadow(vec3 ro, vec3 rd){
+  float res = 1.0, t = 0.03;
+  for (int i = 0; i < 28; i++){
+    float h = mapD(ro + rd*t);
+    res = min(res, 10.0*h/t);
+    t += clamp(h, 0.02, 0.2);
+    if (res < 0.005 || t > 4.0) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+float calcAO(vec3 p, vec3 n){
+  float occ = 0.0, sca = 1.0;
+  for (int i = 0; i < 5; i++){
+    float h = 0.02 + 0.12*float(i);
+    occ += (h - mapD(p + n*h)) * sca;
+    sca *= 0.75;
+  }
+  return clamp(1.0 - 2.0*occ, 0.0, 1.0);
+}
+float hash(vec3 p){ p = fract(p*0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float noise(vec3 x){
+  vec3 i = floor(x), f = fract(x); f = f*f*(3.0-2.0*f);
+  return mix(mix(mix(hash(i), hash(i+vec3(1,0,0)), f.x), mix(hash(i+vec3(0,1,0)), hash(i+vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash(i+vec3(0,0,1)), hash(i+vec3(1,0,1)), f.x), mix(hash(i+vec3(0,1,1)), hash(i+vec3(1,1,1)), f.x), f.y), f.z);
+}
+float biteCut(vec3 p){
+  float m = 1e3;
+  for (int i = 0; i < ${MAXB}; i++){
+    if (i >= uCount) break;
+    m = min(m, abs(biteShape(p, uBites[i])));
+  }
+  return m;
+}
+
+
+float fbm(vec3 x){ float a = 0.5, r = 0.0; for (int i = 0; i < 4; i++){ r += a*noise(x); x = x*2.03 + vec3(1.7, 9.2, 3.1); a *= 0.5; } return r; }
+float hash31(vec3 p){ p = fract(p*0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+// lenticels: small pale speckles scattered over the skin, slightly elongated
+vec2 lenticels(vec3 p){
+  vec3 q = p * vec3(30.0, 36.0, 30.0);
+  vec3 id = floor(q), f = fract(q) - 0.5;
+  float best = 1.0, hv = 0.0;
+  for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++){
+    vec3 o = vec3(float(x), float(y), float(z));
+    vec3 c = o + vec3(hash31(id+o), hash31(id+o+7.1), hash31(id+o+13.7)) - 0.5;
+    vec3 dd = f - c; dd.y *= 0.75;
+    float d = length(dd);
+    if (d < best) { best = d; hv = hash31(id+o+3.3); }
+  }
+  float spot = smoothstep(0.17, 0.06, best) * step(0.45, hv);
+  float ring = smoothstep(0.30, 0.20, best) * smoothstep(0.10, 0.20, best) * step(0.35, hv);
+  return vec2(spot, ring);
+}
+
+float hash21(vec2 p){ p = fract(p*vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x*p.y); }
+vec3 snowSky(vec2 uv){
+  float h = clamp(uv.y*0.9 + 0.5, 0.0, 1.0);
+  vec3 top = vec3(0.10, 0.15, 0.27);
+  vec3 mid = vec3(0.27, 0.36, 0.52);
+  vec3 hor = vec3(0.55, 0.63, 0.75);
+  vec3 c = mix(hor, mid, smoothstep(0.15, 0.55, h));
+  c = mix(c, top, smoothstep(0.5, 1.0, h));
+  float m = length(uv - vec2(0.55, 0.36));
+  c += vec3(0.55, 0.60, 0.70) * exp(-m*m*9.0) * 0.35;
+  float hill = -0.20 + 0.05*sin(uv.x*3.1 + 1.0) + 0.03*sin(uv.x*7.3);
+  float hill2 = -0.27 + 0.04*sin(uv.x*4.7 + 3.0) + 0.02*sin(uv.x*11.0 + 1.0);
+  c = mix(c, vec3(0.50, 0.57, 0.70), smoothstep(hill + 0.006, hill - 0.006, uv.y)*0.8);
+  c = mix(c, vec3(0.70, 0.76, 0.86), smoothstep(hill2 + 0.006, hill2 - 0.006, uv.y)*0.9);
+  return c;
+}
+float snowLayer(vec2 uv, float t, float scale, float speed, float seed){
+  vec2 p = uv * scale;
+  p.y += t * speed;
+  p.x += sin(t*0.6 + seed) * 0.35 + t*0.08;
+  vec2 id = floor(p), f = fract(p) - 0.5;
+  float h = hash21(id + seed);
+  if (h < 0.55) return 0.0;
+  vec2 off = vec2(hash21(id + seed + 1.7), hash21(id + seed + 3.1)) - 0.5;
+  off *= 0.6;
+  float d = length(f - off);
+  float r = 0.06 + 0.08*hash21(id + seed + 5.3);
+  return smoothstep(r, r*0.3, d) * (0.55 + 0.45*h);
+}
+vec3 snowFlakes(vec3 col, vec2 uv, float t){
+  float s = 0.0;
+  s += snowLayer(uv, t, 5.0, 0.35, 0.0) * 0.55;
+  s += snowLayer(uv, t, 8.0, 0.55, 7.0) * 0.75;
+  s += snowLayer(uv + vec2(0.3, 0.0), t, 13.0, 0.85, 13.0) * 0.9;
+  return mix(col, vec3(1.0), clamp(s, 0.0, 1.0));
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - 0.5*uRes) / uRes.y;
+  float j = uJolt * exp(-6.0*uJoltT) * sin(30.0*uJoltT);
+  uv += vec2(0.008*j, 0.004*j);
+
+  vec3 roW = vec3(0.0, 0.35, uDist);
+  vec3 taW = vec3(0.0, 0.05, 0.0);
+  vec3 ww = normalize(taW - roW);
+  vec3 uu = normalize(cross(ww, vec3(0.0, 1.0, 0.0)));
+  vec3 vv = cross(uu, ww);
+  vec3 rdW = normalize(uv.x*uu + uv.y*vv + 1.9*ww);
+
+  vec3 ro = uRot * roW;
+  vec3 rd = uRot * rdW;
+
+  float sq = uJolt * exp(-5.0*uJoltT) * sin(22.0*uJoltT) * 0.07;
+  vec3 scl = vec3(1.0 + 0.5*sq, 1.0 - sq, 1.0 + 0.5*sq);
+  ro /= scl; rd /= scl;
+  float rl = length(rd); rd /= rl;
+
+  vec3 bg = snowSky(uv);
+  bg = snowFlakes(bg, uv, uTime);
+
+  float groundY = -1.25;
+  float tg = 1e9;
+  if (rdW.y < -0.0001) tg = (groundY - roW.y) / rdW.y;
+
+  float t = 0.0, mat = -1.0;
+  bool hit = false;
+  for (int i = 0; i < 120; i++){
+    vec3 p = ro + rd*t;
+    float m;
+    float d = mapScene(p, m);
+    if (d < 0.0008*t + 0.0004) { hit = true; mat = m; break; }
+    t += d * 0.8;
+    if (t > 12.0) break;
+  }
+  float tWorld = t / rl;
+
+  vec3 col = bg;
+  vec3 lightW = normalize(vec3(-0.55, 0.85, 0.75));
+  if (hit && tWorld < tg) {
+    vec3 pw = ro + rd*t;
+    vec3 p = pw / uScale;
+    vec3 n = calcNormal(pw);
+    vec3 nW = transpose(uRot) * n;
+    vec3 lO = uRot * lightW;
+    vec3 vO = -rd;
+    float ao = calcAO(pw, n);
+    float ndl = dot(n, lO);
+    float dif = clamp(ndl, 0.0, 1.0);
+    float sha = dif > 0.0 ? softShadow(pw + n*0.01, lO) : 0.0;
+    float sha2 = mix(0.40, 1.0, sha);
+    vec3 h = normalize(lO + vO);
+    float ndv = clamp(dot(n, vO), 0.0, 1.0);
+    float fre = pow(1.0 - ndv, 4.0);
+
+    vec3 base; float spec = 0.1, shin = 16.0;
+    float flesh = 0.0;   // 1 on exposed flesh
+    float skinMask = 0.0;
+    float roughVar = 1.0;
+    if (mat < 0.5) {
+      // ---- skin ----
+      float ang = atan(p.z, p.x);
+      float blotch = fbm(p*1.7);
+      float fine = fbm(p*6.0);
+      // deep crimson base with brighter red blush
+      base = mix(vec3(0.30, 0.012, 0.012), vec3(0.62, 0.035, 0.022), smoothstep(0.3, 0.75, blotch));
+      base = mix(base, vec3(0.72, 0.07, 0.03), smoothstep(0.45, 0.8, fine)*0.45);
+      // vertical striping, slightly wavy, radiating from the stem
+      float wob = fbm(vec3(ang*1.2, p.y*0.8, 2.0)) - 0.5;
+      float stripes = 0.5 + 0.5*sin(ang*14.0 + wob*7.0 + 1.5*sin(p.y*2.0));
+      stripes = smoothstep(0.35, 0.85, stripes) * smoothstep(0.25, 0.7, fbm(vec3(ang*2.0, p.y*1.3, 5.0)) + 0.15);
+      vec3 stripeCol = mix(vec3(0.55, 0.05, 0.02), vec3(0.78, 0.30, 0.06), smoothstep(-0.6, 0.5, p.y));
+      base = mix(base, stripeCol, stripes*0.55);
+      // yellow-green blush on the shaded side and near the bottom
+      float side = 0.5 + 0.5*sin(ang + 2.3);
+      float blush = smoothstep(0.45, 0.95, side) * smoothstep(0.35, 0.8, fbm(p*2.3 + 4.0) + 0.2);
+      blush = max(blush, smoothstep(-0.45, -0.95, p.y) * smoothstep(0.3, 0.7, fbm(p*3.0 + 1.0)));
+      base = mix(base, vec3(0.72, 0.50, 0.10), blush*0.55);
+      base = mix(base, vec3(0.55, 0.55, 0.12), blush*blush*0.35);
+      // darker in the stem and calyx dimples
+      float dimple = smoothstep(0.55, 0.95, abs(p.y)) * smoothstep(0.5, 0.12, length(p.xz));
+      base *= 1.0 - 0.45*dimple;
+      base = mix(base, vec3(0.30, 0.20, 0.06), dimple*smoothstep(-0.8, -1.0, p.y)*0.5);
+      // lenticels
+      vec2 lt = lenticels(p);
+      base = mix(base, vec3(0.80, 0.62, 0.36), lt.x*0.38);
+      base = mix(base, base*0.7, lt.y*0.5);
+      // fine skin pores
+      base *= 0.95 + 0.10*noise(p*70.0);
+      spec = 0.55; shin = 90.0;
+      skinMask = 1.0;
+      roughVar = 1.0 - 0.3*lt.x;
+      // ---- exposed flesh on bite surfaces ----
+      float cut = biteCut(p);
+      if (uCount > 0 && cut < 0.028 && sdApple(p) < -0.010) {
+        flesh = 1.0;
+        float grain = noise(p*45.0);
+        float fib = fbm(vec3(p.x*30.0, p.y*6.0, p.z*30.0));
+        base = mix(vec3(0.90, 0.86, 0.66), vec3(0.98, 0.96, 0.84), grain);
+        base = mix(base, vec3(0.86, 0.84, 0.60), smoothstep(0.45, 0.75, fib)*0.5);
+        // faint radial fibres from the core
+        float rr = length(p.xz);
+        float rad = 0.5 + 0.5*sin(ang*40.0 + fbm(p*5.0)*4.0);
+        base *= 1.0 - 0.05*rad*smoothstep(0.2, 0.6, rr);
+        // vascular ring / core line
+        float cr = sdCore(p);
+        base = mix(base, vec3(0.78, 0.74, 0.50), (1.0 - smoothstep(0.0, 0.06, abs(cr + 0.10)))*0.45);
+        // red skin rim right at the bite edge
+        float rim = 1.0 - smoothstep(0.0, 0.05, -sdApple(p));
+        spec = 0.22; shin = 28.0;
+        skinMask = 0.0;
+      }
+    } else if (mat < 1.5) {
+      // stem: brown, fibrous, lighter corky flecks
+      float fib = noise(vec3(p.x*60.0, p.y*8.0, p.z*60.0));
+      base = mix(vec3(0.16, 0.085, 0.04), vec3(0.34, 0.21, 0.10), fib);
+      base = mix(base, vec3(0.45, 0.36, 0.22), smoothstep(0.75, 0.95, noise(p*40.0))*0.6);
+      base *= 1.0 - 0.3*smoothstep(0.75, 0.95, p.y);
+      spec = 0.08; shin = 12.0;
+    } else if (mat < 2.5) {
+      // leaf with veins
+      vec3 lq = leafLocal(p);
+      float mott = fbm(lq*14.0);
+      base = mix(vec3(0.05, 0.20, 0.035), vec3(0.16, 0.40, 0.08), mott);
+      float tt = clamp(lq.x/0.34, -1.0, 1.0);
+      float lw = 0.105 * pow(max(1.0 - tt*tt, 0.0), 0.75) + 0.003;
+      float mid = 1.0 - smoothstep(0.004, 0.014, abs(lq.z));
+      // side veins branching from the midrib, angled toward the tip
+      float sv = abs(fract((lq.x - abs(lq.z)*0.9)*22.0) - 0.5);
+      float side = (1.0 - smoothstep(0.02, 0.07, sv)) * smoothstep(0.0, 0.02, abs(lq.z)) * smoothstep(1.0, 0.7, abs(lq.z)/lw);
+      float vein = max(mid, side*0.55);
+      base = mix(base, vec3(0.36, 0.50, 0.14), vein*0.8);
+      // paler underside edge
+      base = mix(base, vec3(0.30, 0.42, 0.16), smoothstep(0.8, 1.0, abs(lq.z)/lw)*0.4);
+      spec = 0.30; shin = 36.0;
+    } else {
+      // core: pale, fibrous, with seed chambers and seeds when exposed
+      float mott = noise(p*22.0);
+      base = mix(vec3(0.80, 0.72, 0.50), vec3(0.66, 0.56, 0.36), mott);
+      float ang = atan(p.z, p.x);
+      float rr = length(p.xz);
+      // five seed chambers around the axis
+      float sect = cos(5.0*ang);
+      float chamber = smoothstep(0.55, 0.9, sect) * smoothstep(0.10, 0.16, rr) * smoothstep(0.40, 0.30, rr) * smoothstep(0.42, 0.30, abs(p.y + 0.03));
+      base = mix(base, vec3(0.40, 0.30, 0.16), chamber*0.7);
+      // seeds: dark brown teardrops in the chambers
+      float seedY = abs(fract((p.y + 0.03)*3.2 + 0.5) - 0.5);
+      float seed = chamber * smoothstep(0.22, 0.10, seedY) ;
+      base = mix(base, vec3(0.16, 0.08, 0.035), seed*0.85);
+      spec = 0.12; shin = 18.0;
+    }
+
+    // ---- lighting ----
+    vec3 lin = vec3(0.0);
+    // wrapped diffuse for soft subsurface-like shading
+    float wrap = (mat < 0.5 || mat > 2.5) ? 0.35 : 0.1;
+    float wdif = clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0);
+    lin += vec3(1.0, 0.95, 0.88) * wdif * sha2 * 1.05;
+    // sky light (cool) and snow bounce from below
+    lin += vec3(0.34, 0.42, 0.60) * (0.5 + 0.5*nW.y) * 0.50;
+    lin += vec3(0.55, 0.58, 0.66) * (0.5 - 0.5*nW.y) * 0.40;
+    // back/rim translucency
+    float back = pow(clamp(dot(vO, -lO), 0.0, 1.0), 2.0) * pow(1.0 - ndv, 1.5);
+    vec3 sss = (flesh > 0.5 || mat > 2.5) ? vec3(1.0, 0.95, 0.75) : vec3(0.9, 0.18, 0.08);
+    col = base * lin * ao;
+    col += base * sss * back * 0.35;
+    // thin-skin glow near silhouette
+    col += sss * pow(1.0 - ndv, 3.0) * 0.06 * (1.0 - flesh);
+
+    float ndh = clamp(dot(n, h), 0.0, 1.0);
+    float sp = pow(ndh, shin * roughVar) * spec * sha2;
+    // waxy broad sheen on skin
+    if (skinMask > 0.5) sp += pow(ndh, 12.0) * 0.06 * sha2;
+    col += vec3(1.0, 0.98, 0.95) * sp;
+    if (skinMask > 0.5 || mat > 1.5 && mat < 2.5) {
+      vec3 rW = reflect(rdW, nW);
+      // winter environment: sky above, snow below
+      vec3 env = mix(vec3(0.78, 0.82, 0.90), vec3(0.22, 0.30, 0.46), smoothstep(-0.2, 0.6, rW.y));
+      env = mix(env, vec3(0.10, 0.15, 0.27), smoothstep(0.6, 1.0, rW.y));
+      float soft = pow(clamp(dot(rW, lightW), 0.0, 1.0), 8.0);
+      env += vec3(1.0, 0.98, 0.94) * soft * 0.8;
+      float fres = 0.04 + 0.96*pow(1.0 - ndv, 5.0);
+      col += env * fres * (skinMask > 0.5 ? 0.55 : 0.3) * mix(0.6, 1.0, ao);
+      // secondary soft highlight from the right
+      vec3 l2 = uRot * normalize(vec3(0.8, 0.25, 0.4));
+      col += vec3(0.75, 0.82, 1.0) * pow(clamp(dot(n, normalize(l2 + vO)), 0.0, 1.0), 50.0) * 0.22 * skinMask;
+    } else if (flesh > 0.5) {
+      // moist-looking soft sheen on flesh (no droplets)
+      col += vec3(1.0) * pow(ndh, 20.0) * 0.10 * sha2;
+    }
+    // filmic-ish tonemap then gamma
+    col = col / (col + vec3(0.85)) * 1.85;
+    col = pow(clamp(col, 0.0, 1.0), vec3(1.0/2.2));
+  } else if (tg > 0.0 && tg < 40.0) {
+    vec3 gp = roW + rdW*tg;
+    vec3 gO = uRot * (gp + vec3(0.0, 0.02, 0.0));
+    float sh = softShadow(gO, uRot * lightW);
+    float dist = length(gp.xz);
+    float sn = fbm(gp*2.5)*0.7 + noise(gp*28.0)*0.15;
+    vec3 g = mix(vec3(0.76, 0.81, 0.90), vec3(0.93, 0.95, 0.99), sn) * (1.0 - 0.22*smoothstep(2.0, 9.0, dist));
+    g *= vec3(0.94, 0.96, 1.04);
+    // sparkle
+    float spk = step(0.985, noise(gp*90.0)) * 0.5;
+    g += spk;
+    // contact shadow: soft, bluish, offset away from the light
+    vec2 sc = gp.xz - vec2(0.35, -0.45) * 0.0;
+    float contact = exp(-dot(sc, sc) * 0.75);
+    float shadowTint = mix(0.42, 1.0, sh);
+    g *= shadowTint;
+    g = mix(g, g*vec3(0.72, 0.78, 0.95), contact*(1.0 - sh)*0.6 + contact*0.25);
+    g *= 1.0 - 0.30*exp(-dist*dist*1.4);
+    // apple reflected faintly in nothing; keep snow
+    col = mix(pow(g / (g + 0.85) * 1.85, vec3(1.0/2.2)), snowSky(vec2(0.0, -0.32)), smoothstep(5.0, 16.0, tg));
+  }
+  OUT = vec4(col, 1.0);
+}`;
+
+function compile(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(prog, "aPos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+const U = {};
+for (const n of ["uRes", "uRot", "uDist", "uBites[0]", "uCount", "uJolt", "uJoltT", "uScale", "uTime"]) U[n] = gl.getUniformLocation(prog, n);
+
+// ---------- state ----------
+let yaw = 0.5, pitch = 0.12;
+let velYaw = 0.25, velPitch = 0;
+let interacted = false;
+let dist = 4.6, distTarget = 4.6;
+const bites = [];           // {c:[x,y,z], r, t0, r0}
+let bitesTaken = 0;
+let joltStart = -10;
+const BITE_R = 0.92;
+const MAX_BITES = 5;
+// after the last bite, eat away whatever flesh is left around the core
+function finishToCore(now, view){
+  const toCam = [-view[0], -view[1], -view[2]];
+  const right = norm(cross([0, 1, 0], toCam));
+  const dirs = [toCam, [-toCam[0], -toCam[1], -toCam[2]], right, [-right[0], -right[1], -right[2]],
+                [right[0]*0.7, 0.7, right[2]*0.7], [-right[0]*0.7, -0.7, -right[2]*0.7]];
+  dirs.forEach((d, i) => {
+    const R = 1.35;
+    bites.push({ c: [d[0]*R*0.98, d[1]*R*0.98 - 0.03, d[2]*R*0.98], r: R, t0: now + 0.05 + i*0.06 });
+  });
+}
+const SCALLOP_R = 0.24;
+const CORE_C = [0, -0.03, 0], CORE_R = [0.30, 0.40, 0.30];
+// reset state machine: idle -> wait -> shrink -> grow -> idle
+let phase = "idle", phaseT = 0;
+let scale = 1;
+
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", resize);
+
+function rotY(a){ const c = Math.cos(a), s = Math.sin(a); return [c, 0, -s, 0, 1, 0, s, 0, c]; }
+function rotX(a){ const c = Math.cos(a), s = Math.sin(a); return [1, 0, 0, 0, c, s, 0, -s, c]; }
+function mul(a, b){
+  const o = new Array(9);
+  for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) { let s = 0; for (let k = 0; k < 3; k++) s += a[k*3 + r] * b[c*3 + k]; o[c*3 + r] = s; }
+  return o;
+}
+function apply(m, v){ return [m[0]*v[0] + m[3]*v[1] + m[6]*v[2], m[1]*v[0] + m[4]*v[1] + m[7]*v[2], m[2]*v[0] + m[5]*v[1] + m[8]*v[2]]; }
+function worldToObj(){ return mul(rotX(pitch), rotY(yaw)); }
+
+const easeOutCubic = x => 1 - Math.pow(1 - x, 3);
+const easeInCubic = x => x*x*x;
+function easeOutBack(x){ const c1 = 1.70158, c3 = c1 + 1; return 1 + c3*Math.pow(x - 1, 3) + c1*Math.pow(x - 1, 2); }
+
+// remaining flesh estimate
+let samplePts = null;
+function buildSamples(){
+  samplePts = [];
+  for (let x = -1.1; x <= 1.1; x += 0.16) for (let y = -1.1; y <= 1.1; y += 0.16) for (let z = -1.1; z <= 1.1; z += 0.16) {
+    const p = [x, y, z];
+    if (sdApple(p) < -0.03 && sdCore(p) > 0.04) samplePts.push(p);
+  }
+}
+function remainingFraction(){
+  if (!samplePts) buildSamples();
+  let left = 0;
+  for (const p of samplePts) {
+    let inside = true;
+    for (const b of bites) if (Math.hypot(p[0]-b.c[0], p[1]-b.c[1], p[2]-b.c[2]) < b.r) { inside = false; break; }
+    if (inside) left++;
+  }
+  return left / samplePts.length;
+}
+
+let last = performance.now();
+function frame(now){
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  const t = now / 1000;
+  if (!dragging) {
+    yaw += velYaw * dt;
+    pitch += velPitch * dt;
+    const damp = Math.pow(0.04, dt);
+    velYaw *= damp; velPitch *= damp;
+    if (!interacted) velYaw = 0.25;
+  }
+  if (pitch > 1.25) { pitch += (1.25 - pitch) * Math.min(1, dt*10); velPitch = 0; }
+  if (pitch < -1.25) { pitch += (-1.25 - pitch) * Math.min(1, dt*10); velPitch = 0; }
+  dist += (distTarget - dist) * (1 - Math.exp(-dt * 12));
+
+  // reset animation
+  if (phase === "wait") { if (t - phaseT > 3.0) { phase = "shrink"; phaseT = t; hideGreeting(); } }
+  else if (phase === "shrink") {
+    const k = Math.min(1, (t - phaseT) / 0.45);
+    scale = 1 - easeInCubic(k) * 0.98;
+    if (k >= 1) { bites.length = 0; bitesTaken = 0; updateCount(); phase = "grow"; phaseT = t; pop(); }
+  } else if (phase === "grow") {
+    const k = Math.min(1, (t - phaseT) / 0.75);
+    scale = 0.02 + 0.98 * easeOutBack(k);
+    if (k >= 1) { scale = 1; phase = "idle"; interacted = false; }
+  } else scale = 1;
+
+  resize();
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniformMatrix3fv(U.uRot, false, new Float32Array(worldToObj()));
+  gl.uniform1f(U.uDist, dist);
+  const arr = new Float32Array(MAXB * 4);
+  let n = 0;
+  for (const b of bites) {
+    if (n >= MAXB) break;
+    const age = t - b.t0;
+    const e = easeOutCubic(Math.min(1, age / 0.32));
+    arr[n*4] = b.c[0]; arr[n*4+1] = b.c[1]; arr[n*4+2] = b.c[2]; arr[n*4+3] = Math.max(0.001, b.r * (0.15 + 0.85*e));
+    n++;
+  }
+  gl.uniform4fv(U["uBites[0]"], arr);
+  gl.uniform1i(U.uCount, n);
+  const jt = t - joltStart;
+  gl.uniform1f(U.uJolt, jt < 1.2 ? 1 : 0);
+  gl.uniform1f(U.uJoltT, Math.max(jt, 0));
+  gl.uniform1f(U.uScale, Math.max(scale, 0.02));
+  gl.uniform1f(U.uTime, t);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(frame);
+}
+
+// ---------- CPU picking ----------
+const smin = (a, b, k) => { const h = Math.max(0, Math.min(1, 0.5 + 0.5*(b-a)/k)); return b*(1-h) + a*h - k*h*(1-h); };
+const smax = (a, b, k) => -smin(-a, -b, k);
+function sdApple(p){
+  const y = p[1];
+  const ang = Math.atan2(p[2], p[0]);
+  let prof = 1.0 + 0.075*y - 0.085*y*y - 0.02*y*y*y;
+  prof *= 1.0 + 0.020*Math.cos(5.0*ang + 0.6)*(0.55 + 0.45*smoothstepJS(-0.6, 0.7, y));
+  const q = [p[0]/prof, (y + 0.02)*1.07, p[2]/prof];
+  let d = (Math.hypot(q[0], q[1], q[2]) - 1.0) * 0.86;
+  const t = [p[0], p[1] - 1.00, p[2]];
+  const k = 1.0 + 0.15*Math.cos(5.0*ang);
+  d = smax(d, -(Math.hypot(t[0]*k, t[1]*1.15, t[2]*k) - 0.34), 0.09);
+  const b = [p[0], p[1] + 1.00, p[2]];
+  d = smax(d, -(Math.hypot(b[0], b[1]*1.2, b[2]) - 0.28), 0.08);
+  return d;
+}
+function smoothstepJS(a, b, x){ const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t*t*(3 - 2*t); }
+function sdStem(p){
+  const q = [p[0], p[1] - 0.80, p[2]];
+  const a = -0.22, c = Math.cos(a), sn = Math.sin(a);
+  let x = c*q[0] - sn*q[1]; const y = sn*q[0] + c*q[1];
+  const h = 0.30;
+  const yc = Math.max(-h, Math.min(h, y));
+  x -= 0.05*(yc/h)*(yc/h);
+  let r = 0.030 + 0.020*smoothstepJS(0.0, h, yc) + 0.012*smoothstepJS(-0.05, -h, yc);
+  r += 0.003*Math.sin(yc*60.0);
+  const dx = Math.abs(Math.hypot(x, q[2])) - r, dy = Math.abs(y) - h;
+  return Math.min(Math.max(dx, dy), 0) + Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) - 0.008;
+}
+function biteShapeCPU(p, b){
+  const d = [p[0]-b.c[0], p[1]-b.c[1], p[2]-b.c[2]];
+  const bs = Math.hypot(d[0], d[1], d[2]) - b.r;
+  const al = Math.hypot(b.c[0], b.c[1], b.c[2]) || 1;
+  const ax = [b.c[0]/al, b.c[1]/al, b.c[2]/al];
+  let t1 = cross(ax, [0, 1, 0]); t1 = [t1[0] + 1e-3, t1[1], t1[2]]; t1 = norm(t1);
+  const t2 = cross(ax, t1);
+  const an = Math.atan2(dot3(d, t2), dot3(d, t1));
+  const teeth = Math.sin(an*9.0) * 0.6 + Math.sin(an*17.0 + 1.3) * 0.25;
+  const rp = Math.hypot(d[0] - ax[0]*dot3(d, ax), d[1] - ax[1]*dot3(d, ax), d[2] - ax[2]*dot3(d, ax));
+  return bs + 0.012 * teeth * smoothstepJS(0.1, 0.6, b.r) * smoothstepJS(0.04, 0.30, rp);
+}
+function sdCore(p){
+  const yy = Math.max(-0.84, Math.min(0.80, p[1]));
+  let r = 0.17 + 0.17*yy*yy + 0.05*yy*yy*yy*yy;
+  r += 0.010*Math.cos(5.0*Math.atan2(p[2], p[0]));
+  const e = Math.max(Math.abs(p[1] + 0.02) - 0.66, 0.0);
+  r *= Math.sqrt(Math.max(1.0 - (e/0.20)*(e/0.20), 0.0));
+  const dx = Math.hypot(p[0], p[2]) - r, dy = Math.abs(p[1] - yy);
+  return Math.min(Math.max(dx, dy), 0) + Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) - 0.015;
+}
+function biteShapeCPU(p, b){
+  const d = [p[0]-b.c[0], p[1]-b.c[1], p[2]-b.c[2]];
+  const bs = Math.hypot(d[0], d[1], d[2]) - b.r;
+  const al = Math.hypot(b.c[0], b.c[1], b.c[2]) || 1;
+  const ax = [b.c[0]/al, b.c[1]/al, b.c[2]/al];
+  let t1 = cross(ax, [0, 1, 0]); t1 = [t1[0] + 1e-3, t1[1], t1[2]]; t1 = norm(t1);
+  const t2 = cross(ax, t1);
+  const an = Math.atan2(dot3(d, t2), dot3(d, t1));
+  const teeth = Math.sin(an*9.0) * 0.6 + Math.sin(an*17.0 + 1.3) * 0.25;
+  const rp = Math.hypot(d[0] - ax[0]*dot3(d, ax), d[1] - ax[1]*dot3(d, ax), d[2] - ax[2]*dot3(d, ax));
+  return bs + 0.012 * teeth * smoothstepJS(0.1, 0.6, b.r) * smoothstepJS(0.04, 0.30, rp);
+}
+function sdCore(p){
+  const y = Math.max(-0.80, Math.min(0.76, p[1]));
+  let r = 0.21 + 0.20*y*y + 0.06*y*y*y*y;
+  r += 0.012*Math.cos(5.0*Math.atan2(p[2], p[0]));
+  const dx = Math.hypot(p[0], p[2]) - r, dy = Math.abs(p[1] - y);
+  return Math.min(Math.max(dx, dy), 0) + Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) - 0.02;
+}
+function mapCPU(p){
+  p = [p[0]/scale, p[1]/scale, p[2]/scale];
+  const apple = sdApple(p);
+  let da = apple, mat = 0;
+  for (const b of bites) da = smax(da, -biteShapeCPU(p, b), 0.03);
+  if (bites.length) { const core = sdCore(p); const dc = Math.max(core, apple); if (dc < da && core < da) { da = dc; mat = 3; } }
+  const st = sdStem(p); if (st < da) { da = st; mat = 1; }
+  return { d: da * scale, mat };
+}
+function normalCPU(p){
+  const e = 0.002;
+  const f = (x, y, z) => mapCPU([x, y, z]).d;
+  return norm([f(p[0]+e,p[1],p[2]) - f(p[0]-e,p[1],p[2]), f(p[0],p[1]+e,p[2]) - f(p[0],p[1]-e,p[2]), f(p[0],p[1],p[2]+e) - f(p[0],p[1],p[2]-e)]);
+}
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; };
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+
+function pick(clientX, clientY){
+  const rect = canvas.getBoundingClientRect();
+  const uvx = ((clientX - rect.left) - 0.5*rect.width) / rect.height;
+  const uvy = (0.5*rect.height - (clientY - rect.top)) / rect.height;
+  const roW = [0, 0.35, dist], taW = [0, 0.05, 0];
+  const ww = norm(sub(taW, roW));
+  const uu = norm(cross(ww, [0, 1, 0]));
+  const vv = cross(uu, ww);
+  const rdW = norm([uu[0]*uvx + vv[0]*uvy + ww[0]*1.9, uu[1]*uvx + vv[1]*uvy + ww[1]*1.9, uu[2]*uvx + vv[2]*uvy + ww[2]*1.9]);
+  const M = worldToObj();
+  const ro = apply(M, roW), rd = apply(M, rdW);
+  let t = 0;
+  for (let i = 0; i < 220; i++) {
+    const p = [ro[0]+rd[0]*t, ro[1]+rd[1]*t, ro[2]+rd[2]*t];
+    const m = mapCPU(p);
+    if (m.d < 0.0015) return { p: [p[0]/scale, p[1]/scale, p[2]/scale], mat: m.mat };
+    t += Math.max(m.d * 0.75, 0.0008);
+    if (t > 12) break;
+  }
+  return null;
+}
+
+const dot3 = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+function biteAt(clientX, clientY){
+  if (phase !== "idle") return false;
+  const hit = pick(clientX, clientY);
+  if (!hit || hit.mat === 1) return false;
+  const p = hit.p;
+  const M = worldToObj();
+  const cam = apply(M, [0, 0.35, dist]);
+  const view = norm([-cam[0], -cam[1] + 0.05, -cam[2]]); // camera -> apple
+  // direction, perpendicular to the view, from the apple axis toward the clicked point
+  let dir = [p[0] - view[0]*dot3(p, view), p[1] - view[1]*dot3(p, view), p[2] - view[2]*dot3(p, view)];
+  if (Math.hypot(dir[0], dir[1], dir[2]) < 0.10) {
+    // clicked near the middle of the face: take the bite from the upper side
+    const up = apply(M, [0, 1, 0]);
+    dir = [up[0] - view[0]*dot3(up, view) + 0.35, up[1] - view[1]*dot3(up, view), up[2] - view[2]*dot3(up, view)];
+  }
+  dir = norm(dir);
+  // walk outward from the axis along dir until we leave the (already bitten) apple
+  let sOut = 0.0, prev = 0.0;
+  for (let k = 0; k < 120; k++) {
+    const q = [dir[0]*sOut, dir[1]*sOut - 0.03, dir[2]*sOut];
+    const d = mapCPU([q[0]*scale, q[1]*scale, q[2]*scale]).d / scale;
+    if (sOut > 0.25 && d > 0.0) break;
+    prev = sOut;
+    sOut += Math.max(d * 0.7, 0.012);
+    if (sOut > 2.0) break;
+  }
+  const R = BITE_R;
+  const now = performance.now()/1000;
+  const toCam = [-view[0], -view[1], -view[2]];
+  // Bite cavity opens toward the viewer: the cutter centre sits in front of the clicked spot
+  // (toward the camera), shifted a little toward the silhouette so the outline gets a crescent.
+  const clickedEdge = Math.hypot(p[0] - view[0]*dot3(p, view), p[1] - view[1]*dot3(p, view), p[2] - view[2]*dot3(p, view));
+  const edgeW = Math.max(0, Math.min(1, (clickedEdge - 0.35) / 0.45));
+  const off = norm([toCam[0]*0.85 + dir[0]*(0.35 + 0.45*edgeW), toCam[1]*0.85 + dir[1]*(0.35 + 0.45*edgeW), toCam[2]*0.85 + dir[2]*(0.35 + 0.45*edgeW)]);
+  const c = [p[0] + off[0]*R*0.62, p[1] + off[1]*R*0.62, p[2] + off[2]*R*0.62];
+  bites.push({ c, r: R, t0: now });
+  while (bites.length > MAXB) bites.shift();
+  bitesTaken++;
+  joltStart = now;
+  updateCount();
+  crunch();
+  const rem = remainingFraction();
+  if (bitesTaken >= MAX_BITES || rem < 0.12) {
+    finishToCore(now, view);
+    phase = "wait"; phaseT = now; showGreeting();
+  }
+  return true;
+}
+
+// ---------- sound ----------
+let actx = null, muted = false;
+function audio(){
+  if (!actx) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) actx = new AC(); }
+  if (actx && actx.state === "suspended") actx.resume();
+  return actx;
+}
+function noiseBuffer(ctx, dur){
+  const b = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
+  const d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+  return b;
+}
+function crunch(){
+  const ctx = audio(); if (!ctx || muted) return;
+  const t0 = ctx.currentTime + 0.01;
+  const master = ctx.createGain(); master.gain.value = 0.9; master.connect(ctx.destination);
+  const crack = ctx.createBufferSource(); crack.buffer = noiseBuffer(ctx, 0.08);
+  const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 1800;
+  const cg = ctx.createGain(); cg.gain.setValueAtTime(0.9, t0); cg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.07);
+  crack.connect(hp).connect(cg).connect(master); crack.start(t0);
+  const grains = 9;
+  for (let i = 0; i < grains; i++) {
+    const ts = t0 + 0.02 + i * (0.022 + Math.random()*0.02);
+    const src = ctx.createBufferSource(); src.buffer = noiseBuffer(ctx, 0.06);
+    const bp = ctx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 900 + Math.random()*2600; bp.Q.value = 1.2 + Math.random()*2;
+    const g = ctx.createGain(); const amp = 0.55 * (1 - i/(grains+2)) * (0.6 + Math.random()*0.4);
+    g.gain.setValueAtTime(0.0001, ts); g.gain.exponentialRampToValueAtTime(amp, ts + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, ts + 0.035 + Math.random()*0.03);
+    src.connect(bp).connect(g).connect(master); src.start(ts); src.stop(ts + 0.08);
+  }
+  const osc = ctx.createOscillator(); osc.type = "sine"; osc.frequency.setValueAtTime(160, t0); osc.frequency.exponentialRampToValueAtTime(70, t0 + 0.12);
+  const og = ctx.createGain(); og.gain.setValueAtTime(0.35, t0); og.gain.exponentialRampToValueAtTime(0.001, t0 + 0.14);
+  osc.connect(og).connect(master); osc.start(t0); osc.stop(t0 + 0.16);
+}
+function chime(){
+  const ctx = audio(); if (!ctx || muted) return;
+  const t0 = ctx.currentTime + 0.02;
+  [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+    const o = ctx.createOscillator(); o.type = "sine"; o.frequency.value = f;
+    const g = ctx.createGain(); const ts = t0 + i*0.12;
+    g.gain.setValueAtTime(0.0001, ts); g.gain.exponentialRampToValueAtTime(0.22, ts + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, ts + 1.1);
+    o.connect(g).connect(ctx.destination); o.start(ts); o.stop(ts + 1.2);
+  });
+}
+function pop(){
+  const ctx = audio(); if (!ctx || muted) return;
+  const t0 = ctx.currentTime + 0.01;
+  const o = ctx.createOscillator(); o.type = "triangle"; o.frequency.setValueAtTime(300, t0); o.frequency.exponentialRampToValueAtTime(900, t0 + 0.12);
+  const g = ctx.createGain(); g.gain.setValueAtTime(0.3, t0); g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18);
+  o.connect(g).connect(ctx.destination); o.start(t0); o.stop(t0 + 0.2);
+}
+
+// ---------- input ----------
+const pointers = new Map();
+let dragging = false, downInfo = null, pinchStart = null;
+let lastMoveT = 0;
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  audio();
+  if (pointers.size === 1) { downInfo = { x: e.clientX, y: e.clientY, t: performance.now(), moved: 0, id: e.pointerId }; dragging = false; velYaw = 0; velPitch = 0; }
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchStart = { d: Math.hypot(a.x-b.x, a.y-b.y), dist: distTarget }; if (downInfo) downInfo.moved = 999; }
+});
+canvas.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
+  const prev = pointers.get(e.pointerId);
+  const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2 && pinchStart) {
+    const [a, b] = [...pointers.values()];
+    const d = Math.hypot(a.x-b.x, a.y-b.y);
+    distTarget = Math.max(2.3, Math.min(9, pinchStart.dist * pinchStart.d / Math.max(d, 1)));
+    interacted = true; return;
+  }
+  if (downInfo && downInfo.id === e.pointerId) {
+    downInfo.moved = Math.max(downInfo.moved, Math.hypot(e.clientX - downInfo.x, e.clientY - downInfo.y));
+    if (downInfo.moved > 6) { dragging = true; canvas.classList.add("drag"); }
+  }
+  if (dragging) {
+    interacted = true;
+    yaw += dx * 0.01;
+    pitch += dy * 0.01;
+    const now = performance.now();
+    const mdt = Math.max(8, now - lastMoveT) / 1000; lastMoveT = now;
+    velYaw = velYaw * 0.6 + (dx * 0.01 / mdt) * 0.4;
+    velPitch = velPitch * 0.6 + (dy * 0.01 / mdt) * 0.4;
+  }
+});
+function endPointer(e){
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId);
+  if (pointers.size < 2) pinchStart = null;
+  if (downInfo && downInfo.id === e.pointerId) {
+    const dt = performance.now() - downInfo.t;
+    if (e.type === "pointerup" && downInfo.moved <= 6 && dt < 600) biteAt(e.clientX, e.clientY);
+    downInfo = null;
+  }
+  if (dragging) {
+    // if the pointer paused before release, kill inertia
+    if (performance.now() - lastMoveT > 90) { velYaw = 0; velPitch = 0; }
+    velYaw = Math.max(-6, Math.min(6, velYaw)); velPitch = Math.max(-4, Math.min(4, velPitch));
+  }
+  dragging = false; canvas.classList.remove("drag");
+}
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault(); interacted = true;
+  distTarget = Math.max(2.3, Math.min(9, distTarget * Math.exp(e.deltaY * 0.0012)));
+}, { passive: false });
+
+const countEl = document.getElementById("count");
+function updateCount(){ countEl.textContent = "已咬 " + bitesTaken + " 口"; }
+const muteBtn = document.getElementById("mute");
+const greetEl = document.getElementById("greet");
+function showGreeting(){ greetEl.classList.remove("hide"); void greetEl.offsetWidth; greetEl.classList.add("show"); chime(); }
+function hideGreeting(){ greetEl.classList.remove("show"); greetEl.classList.add("hide"); }
+muteBtn.addEventListener("click", () => { muted = !muted; muteBtn.textContent = muted ? "🔇 静音" : "🔊 声音"; });
+
+window.__apple = {
+  get bites(){ return bites.map(b => ({ c: b.c.slice(), r: b.r })); },
+  get bitesTaken(){ return bitesTaken; },
+  get phase(){ return phase; },
+  get scale(){ return scale; },
+  get view(){ return { yaw, pitch, dist, distTarget }; },
+  remaining: remainingFraction,
+  pick,
+};
+
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
