@@ -340,7 +340,7 @@ function updateHud() {
   els.alive.textContent = `剩余 ${living}`;
   const me = state.players.find((p) => p.id === you);
   if (me) {
-    els.powers.textContent = `泡 ${me.bombsMax} · 威 ${me.range} · 速 ${me.speed.toFixed(1)}`;
+    els.powers.textContent = `泡 ${me.bombsMax} · 威 ${me.range}`;
   }
   if (state.phase === "countdown") {
     els.banner.hidden = false;
@@ -447,18 +447,48 @@ function drawMap(ctx, view, time) {
   for (const item of state.items) {
     const px = ox + (item.x + 0.5) * cell;
     const py = oy + (item.y + 0.5) * cell + Math.sin(time * 4 + item.id) * cell * 0.04;
+    const r = cell * 0.32;
     ctx.beginPath();
-    ctx.arc(px, py, cell * 0.26, 0, Math.PI * 2);
-    ctx.fillStyle = item.kind === "bomb" ? "#9fe0ff" : item.kind === "fire" ? "#ffb347" : "#ffe56a";
+    ctx.arc(px, py, r, 0, Math.PI * 2);
+    ctx.fillStyle = item.kind === "bomb" ? "#8fd4ff" : "#ffb15a";
     ctx.fill();
     ctx.strokeStyle = "#3a2a28";
-    ctx.lineWidth = Math.max(1.2, cell * 0.045);
+    ctx.lineWidth = Math.max(1.4, cell * 0.05);
     ctx.stroke();
-    ctx.fillStyle = "#3a2a28";
-    ctx.font = `700 ${Math.floor(cell * 0.28)}px sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(item.kind === "bomb" ? "泡" : item.kind === "fire" ? "威" : "速", px, py + 1);
+    ctx.strokeStyle = "#3a2a28";
+    ctx.fillStyle = "#fffaf2";
+    ctx.lineWidth = Math.max(1.6, cell * 0.06);
+    if (item.kind === "bomb") {
+      ctx.beginPath();
+      ctx.arc(px - r * 0.16, py + r * 0.12, r * 0.46, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255,255,255,0.95)";
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(px - r * 0.3, py - r * 0.02, r * 0.12, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255,255,255,0.9)";
+      ctx.fill();
+      ctx.strokeStyle = "#1d6f9a";
+      ctx.lineWidth = Math.max(2, cell * 0.07);
+      ctx.beginPath();
+      ctx.moveTo(px + r * 0.42, py - r * 0.62);
+      ctx.lineTo(px + r * 0.42, py - r * 0.12);
+      ctx.moveTo(px + r * 0.18, py - r * 0.37);
+      ctx.lineTo(px + r * 0.66, py - r * 0.37);
+      ctx.stroke();
+    } else {
+      const arm = r * 0.62;
+      const w = r * 0.2;
+      ctx.fillStyle = "#fff4d2";
+      ctx.fillRect(px - w, py - arm, w * 2, arm * 2);
+      ctx.fillRect(px - arm, py - w, arm * 2, w * 2);
+      ctx.strokeRect(px - w, py - arm, w * 2, arm * 2);
+      ctx.strokeRect(px - arm, py - w, arm * 2, w * 2);
+      ctx.beginPath();
+      ctx.arc(px, py, r * 0.16, 0, Math.PI * 2);
+      ctx.fillStyle = "#ff6a3d";
+      ctx.fill();
+    }
   }
 
   for (const bubble of state.bubbles) {
