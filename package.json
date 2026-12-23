@@ -1,0 +1,20 @@
+{
+  "name": "tang-pao",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "糖泡大作战：手机浏览器多人联机泡泡对战",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "build": "node -e \"console.log('tang-pao: static client, no compile step')\"",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}
