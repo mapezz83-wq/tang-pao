@@ -89,7 +89,7 @@
             <span id="match-code" class="chip">----</span>
             <span id="alive-label">剩余 0</span>
           </div>
-          <div id="power-label" class="powers">泡 1 · 威 1 · 速</div>
+          <div id="power-label" class="powers">泡 1 · 威 1</div>
           <button id="btn-mute" class="btn small" type="button">声音开</button>
         </header>
         <p id="link-status" class="link-status" role="status" hidden></p>
@@ -98,7 +98,11 @@
           <div id="banner" class="banner" hidden></div>
         </div>
         <div class="controls" id="controls">
-          <div id="stick" class="stick" aria-label="移动摇杆">
+          <div id="stick" class="stick" aria-label="方向滑盘">
+            <span class="stick-dir up" aria-hidden="true">▲</span>
+            <span class="stick-dir down" aria-hidden="true">▼</span>
+            <span class="stick-dir left" aria-hidden="true">◀</span>
+            <span class="stick-dir right" aria-hidden="true">▶</span>
             <div id="stick-knob" class="stick-knob"></div>
           </div>
           <p class="keys-hint">方向键移动 · 空格放泡泡</p>
