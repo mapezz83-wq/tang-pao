@@ -56,6 +56,8 @@ uniform float uJolt;    // reaction strength
 uniform float uJoltT;
 uniform float uScale;   // regrow scale
 uniform float uTime;
+uniform float uFit;    // framing: >1 widens the view so the apple fits narrow screens
+uniform vec2 uShift;   // framing offset in screen-uv units (x, y)
 
 const vec3 CORE_C = vec3(0.0, -0.03, 0.0);
 const vec3 CORE_R = vec3(0.30, 0.40, 0.30);
@@ -266,7 +268,8 @@ void main(){
   vec3 ww = normalize(taW - roW);
   vec3 uu = normalize(cross(ww, vec3(0.0, 1.0, 0.0)));
   vec3 vv = cross(uu, ww);
-  vec3 rdW = normalize(uv.x*uu + uv.y*vv + 1.9*ww);
+  vec2 uvc = (uv + uShift) * uFit;
+  vec3 rdW = normalize(uvc.x*uu + uvc.y*vv + 1.9*ww);
 
   vec3 ro = uRot * roW;
   vec3 rd = uRot * rdW;
@@ -493,7 +496,7 @@ const aPos = gl.getAttribLocation(prog, "aPos");
 gl.enableVertexAttribArray(aPos);
 gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 const U = {};
-for (const n of ["uRes", "uRot", "uDist", "uBites[0]", "uCount", "uJolt", "uJoltT", "uScale", "uTime"]) U[n] = gl.getUniformLocation(prog, n);
+for (const n of ["uRes", "uRot", "uDist", "uBites[0]", "uCount", "uJolt", "uJoltT", "uScale", "uTime", "uFit", "uShift"]) U[n] = gl.getUniformLocation(prog, n);
 
 // ---------- state ----------
 let yaw = 0.5, pitch = 0.12;
@@ -522,11 +525,35 @@ const CORE_C = [0, -0.03, 0], CORE_R = [0.30, 0.40, 0.30];
 let phase = "idle", phaseT = 0;
 let scale = 1;
 
+// ---------- framing: keep the whole apple (stem + leaf) in view on any aspect ratio ----------
+// Extent of the apple + stem + leaf in camera-uv units (uv = offset / height, focal 1.9, dist 4.6),
+// over all yaw angles and the allowed pitch range, measured from the geometry.
+const EXT = { x: 0.57, top: 0.555, bot: 0.455 };
+let fit = 1, shiftX = 0, shiftY = 0;
+function computeFraming(cssW, cssH){
+  const aspect = cssW / Math.max(cssH, 1);
+  const portrait = cssH > cssW;
+  // margins in uv units (relative to height); on phones keep clear of the top bar and bottom hint
+  const side = (portrait ? 14 : 10) / cssH;
+  const top = (portrait ? 70 : 8) / cssH;
+  const bot = (portrait ? 64 : 8) / cssH;
+  const halfW = 0.5 * aspect;
+  const availW = Math.max(0.05, halfW - side);
+  const f = Math.max(1, EXT.x / availW, (EXT.top + EXT.bot) / Math.max(0.1, 1 - top - bot));
+  fit = f;
+  // centre the apple vertically in the free area between the top and bottom margins
+  const mid = 0.5 * (EXT.top - EXT.bot);          // uv y of the apple's vertical centre
+  const target = 0.5 * (bot - top);               // uv y of the free area's centre
+  shiftY = mid - target * f;
+  shiftX = 0;
+}
+
 function resize(){
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   gl.viewport(0, 0, canvas.width, canvas.height);
+  computeFraming(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight);
 }
 window.addEventListener("resize", resize);
 
@@ -595,6 +622,8 @@ function frame(now){
   gl.uniform2f(U.uRes, canvas.width, canvas.height);
   gl.uniformMatrix3fv(U.uRot, false, new Float32Array(worldToObj()));
   gl.uniform1f(U.uDist, dist);
+  gl.uniform1f(U.uFit, fit);
+  gl.uniform2f(U.uShift, shiftX, shiftY);
   const arr = new Float32Array(MAXB * 4);
   let n = 0;
   for (const b of bites) {
@@ -705,8 +734,8 @@ const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
 
 function pick(clientX, clientY){
   const rect = canvas.getBoundingClientRect();
-  const uvx = ((clientX - rect.left) - 0.5*rect.width) / rect.height;
-  const uvy = (0.5*rect.height - (clientY - rect.top)) / rect.height;
+  const uvx = (((clientX - rect.left) - 0.5*rect.width) / rect.height + shiftX) * fit;
+  const uvy = ((0.5*rect.height - (clientY - rect.top)) / rect.height + shiftY) * fit;
   const roW = [0, 0.35, dist], taW = [0, 0.05, 0];
   const ww = norm(sub(taW, roW));
   const uu = norm(cross(ww, [0, 1, 0]));
@@ -902,6 +931,7 @@ window.__apple = {
   get view(){ return { yaw, pitch, dist, distTarget }; },
   remaining: remainingFraction,
   pick,
+  get framing(){ return { fit, shiftX, shiftY }; },
 };
 
 resize();
