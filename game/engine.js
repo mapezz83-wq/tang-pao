@@ -251,7 +251,7 @@ function explosionCells(match, bubble) {
 function dropItem(match, x, y) {
   if (match.rng() > match.cfg.dropChance) return;
   const roll = match.rng();
-  const kind = roll < 0.34 ? "bomb" : roll < 0.67 ? "fire" : "speed";
+  const kind = roll < 0.5 ? "bomb" : "fire";
   match.items.push({ id: match.nextItem++, x, y, kind });
 }
 
@@ -335,7 +335,6 @@ function pickup(match, player) {
   match.items.splice(idx, 1);
   if (item.kind === "bomb") player.bombsMax = Math.min(8, player.bombsMax + 1);
   if (item.kind === "fire") player.range = Math.min(7, player.range + 1);
-  if (item.kind === "speed") player.speed = Math.min(6.1, player.speed + 0.42);
   pushEvent(match, { type: "pickup", id: player.id, kind: item.kind });
 }
 
